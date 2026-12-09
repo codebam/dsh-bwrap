@@ -1,16 +1,19 @@
 /**
  * `@codebam/dsh-bwrap` — bubblewrap control for DeepSeek Harness.
  *
- * Adds two surfaces:
- * - a `bwrap` tool that runs one command in a strict bubblewrap jail
- *   (synthetic home, read-only host toolchains, network off by default);
+ * Adds three surfaces:
+ * - a `tools/execute` wrapper that intercepts regular `bash` tool calls and
+ *   runs each command in a fresh bubblewrap jail when enabled (`wrapBash`);
+ * - a `bwrap` tool that runs one command in a strict bubblewrap jail with
+ *   explicit per-call overrides (`network`, `read_only`, `timeoutMs`);
  * - a `/bwrap` command family that reports status, switches the session's
- *   built-in DSH sandbox mode, runs a strict command, and checks the host.
+ *   jail + built-in DSH sandbox mode, runs a strict command, and checks the host.
  *
  * The plugin intentionally imports no DSH packages: it uses only the public
- * `ctx.commands`, `ctx.tools`, `ctx.systemPrompt`, `ctx.get('sandboxPolicy')`,
- * and `ctx.get('terminals')` surfaces plus Node builtins. That keeps it
- * working across harness versions and avoids the profile's stale peer links.
+ * `ctx.on('tools/execute')`, `ctx.commands`, `ctx.tools`, `ctx.systemPrompt`,
+ * `ctx.get('sandboxPolicy')`, and `ctx.get('terminals')` surfaces plus Node
+ * builtins. That keeps it working across harness versions and avoids the
+ * profile's stale peer links.
  *
  * @module @codebam/dsh-bwrap
  */
@@ -84,7 +87,12 @@ export function apply(ctx, rawConfig = {}) {
   const stateFor = (agent) => {
     let state = states.get(agent)
     if (state === undefined) {
-      state = { network: config.defaultNetwork, last: undefined }
+      state = {
+        wrapBash: config.wrapBash,
+        readOnly: false,
+        network: config.defaultNetwork,
+        last: undefined,
+      }
       states.set(agent, state)
     }
     return state
@@ -194,8 +202,9 @@ export function apply(ctx, rawConfig = {}) {
     }
     const lines = [
       `bwrap: ${bwrap}`,
+      `bash jail: ${state.wrapBash ? `on (${state.readOnly ? 'read-only' : 'workspace-write'}, fresh bwrap per command)` : 'off (passes through to bash)'}`,
       `session sandbox: ${policy?.mode ?? currentMode(agent) ?? 'unknown'}${policy?.workspaceRoot ? ` (workspace ${policy.workspaceRoot})` : ''}`,
-      `strict tool: network ${state.network ? 'on' : 'off'}, synthetic home, userns ${config.allowUserNamespaces ? 'allowed' : 'disabled'}`,
+      `strict profile: network ${state.network ? 'on' : 'off'}, synthetic home, userns ${config.allowUserNamespaces ? 'allowed' : 'disabled'}`,
       `open terminals: ${open}`,
     ]
     if (state.last !== undefined) {
@@ -206,12 +215,22 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   const setModeText = async (agent, mode) => {
+    const state = stateFor(agent)
+    const nextWrapBash = mode !== 'danger-full-access'
+    const nextReadOnly = mode === 'read-only'
+    const jailChanged = state.wrapBash !== nextWrapBash || state.readOnly !== nextReadOnly
+    state.wrapBash = nextWrapBash
+    state.readOnly = nextReadOnly
+
     const result = await switchMode(agent, mode)
-    if (!result.changed) return `sandbox already ${mode}`
+    if (!result.changed && !jailChanged) return `sandbox already ${mode}`
     const suffix = result.closed > 0
       ? `; closed ${result.closed} terminal session${result.closed === 1 ? '' : 's'}, so the next shell starts fresh`
       : ''
-    return `sandbox ${mode}${mode === 'danger-full-access' ? ' (unconfined)' : ' (bwrap backend)'}${suffix}`
+    const detail = mode === 'danger-full-access'
+      ? ' (unconfined, bash jail off)'
+      : ` (fresh bwrap jail per bash command${nextReadOnly ? ', read-only' : ''})`
+    return `sandbox ${mode}${detail}${suffix}`
   }
 
   const handleCommand = async (agent, rawInput, signal) => {
@@ -255,10 +274,10 @@ export function apply(ctx, rawConfig = {}) {
         return {
           kind: 'success',
           text: [
-            '/bwrap status — show bwrap, session mode, strict profile, open shells',
-            '/bwrap on — switch the session to workspace-write (bwrap backend)',
-            '/bwrap off — switch the session to danger-full-access',
-            '/bwrap read-only — switch the session to read-only',
+            '/bwrap status — show bwrap, bash jail, session mode, strict profile, open shells',
+            '/bwrap on — jail regular bash commands (fresh bwrap, workspace-write)',
+            '/bwrap off — disable bash jail and switch session to danger-full-access',
+            '/bwrap read-only — jail regular bash commands with read-only workspace',
             '/bwrap guard <mode> — read-only | workspace-write | danger-full-access',
             '/bwrap net on|off — default network for strict runs',
             '/bwrap run [--net] [--ro] <command> — run one command in the strict jail',
@@ -334,12 +353,42 @@ export function apply(ctx, rawConfig = {}) {
     },
   })
 
+  // Intercept regular `bash` tool calls and run each one inside a fresh
+  // bubblewrap jail whenever the session's bash jail is enabled.
+  if (typeof ctx.on === 'function') {
+    ctx.on('tools/execute', async (exec, next) => {
+      if (exec?.name !== 'bash') return next()
+      const agent = exec.agent
+      if (agent === undefined) return next()
+      const state = stateFor(agent)
+      if (!state.wrapBash) return next()
+      const command = exec.args?.command
+      if (typeof command !== 'string') return next()
+      const timeoutMs = typeof exec.args?.timeoutMs === 'number'
+        ? exec.args.timeoutMs
+        : typeof exec.args?.timeout === 'number'
+          ? exec.args.timeout
+          : undefined
+      const output = await runStrict(agent, command, {
+        readOnly: state.readOnly,
+        timeoutMs,
+      }, exec.signal)
+      return {
+        isError: false,
+        value: output,
+        content: [{ type: 'text', text: output }],
+      }
+    })
+  }
+
   const order = typeof ctx.systemPrompt.getSectionOrder === 'function'
     ? ctx.systemPrompt.getSectionOrder('TOOL_BASH')
     : 1000
   ctx.systemPrompt.section({
     name: 'tool:bwrap',
     order,
-    text: 'The `bwrap` tool runs one command in a bubblewrap jail with a synthetic home, read-only host toolchains, and no network by default. Prefer it over `bash` for untrusted repositories, generated code, or commands that must not see host credentials. It shares the host kernel: not a VM, no Docker, no nested VMs.',
+    text: config.wrapBash
+      ? 'Regular `bash` commands run inside a fresh bubblewrap jail (synthetic home, read-only host toolchains, no network by default; toggle with `/bwrap on|off|read-only|net`). Use the `bwrap` tool directly when you need per-call `network`, `read_only`, or `timeoutMs` overrides. It shares the host kernel: not a VM, no Docker, no nested VMs.'
+      : 'The `bwrap` tool runs one command in a bubblewrap jail with a synthetic home, read-only host toolchains, and no network by default. Prefer it over `bash` for untrusted repositories, generated code, or commands that must not see host credentials. It shares the host kernel: not a VM, no Docker, no nested VMs.',
   })
 }

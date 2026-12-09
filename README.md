@@ -4,8 +4,9 @@ Bubblewrap sandbox control for [DeepSeek Harness](https://github.com/deepseek-ai
 
 ## What it does
 
-- Runs one command in a bubblewrap jail with a synthetic `$HOME`, read-only host toolchains, a writable workspace, and no network by default.
-- Switches the session's built-in DSH sandbox mode (`read-only`, `workspace-write`, `danger-full-access`) from a slash command.
+- Intercepts regular `bash` tool calls via `tools/execute` and runs each command in a fresh bubblewrap jail (synthetic `$HOME`, read-only host toolchains, writable workspace, no network by default) whenever enabled (`wrapBash: true`).
+- Exposes an explicit `bwrap` tool for per-call `network`, `read_only`, or `timeoutMs` overrides.
+- Switches the session's jail and built-in DSH sandbox mode (`read-only`, `workspace-write`, `danger-full-access`) from `/bwrap on | off | read-only`.
 - Reports status and diagnoses the host with `/bwrap doctor`.
 
 ## Install
@@ -41,6 +42,7 @@ The row config accepts:
 |---|---|---|
 | `bwrapPath` | `bwrap` | Binary path; falls back to `/run/current-system/sw/bin/bwrap`. |
 | `stateDir` | `~/.local/state/agent-sandbox` | Sandbox-owned caches, never the host's caches. |
+| `wrapBash` | `true` | Intercept regular `bash` tool calls and run each in a fresh `bwrap` jail. |
 | `defaultNetwork` | `false` | Default network posture for strict runs. |
 | `allowUserNamespaces` | `false` | Allow nested user namespaces (needed by Chromium/Electron). |
 | `gpu` | `false` | Expose `/dev/dri` and `/dev/kfd`. |
