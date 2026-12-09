@@ -115,14 +115,15 @@ test('tools/execute intercepts regular bash calls in a fresh bwrap jail when ena
   const onExecute = listeners.get('tools/execute')
   assert.equal(typeof onExecute, 'function')
 
-  // Regular `bash` tool call is intercepted and jailed (does not call next).
+  // Regular `bash` tool call (`exec.arguments`, matching DSH ToolExecution) is
+  // intercepted and jailed (does not call next).
   let nextCalled = 0
   const next = async () => {
     nextCalled += 1
     return { isError: false, value: 'host', content: [{ type: 'text', text: 'host' }] }
   }
   const jailed = await onExecute(
-    { name: 'bash', agent, args: { command: 'test ! -e "$HOME/.ssh" && printf jailed' } },
+    { name: 'bash', agent, arguments: { command: 'test ! -e "$HOME/.ssh" && printf jailed' } },
     next,
   )
   assert.equal(nextCalled, 0)
@@ -130,8 +131,23 @@ test('tools/execute intercepts regular bash calls in a fresh bwrap jail when ena
   assert.equal(jailed.value, 'jailed')
   assert.deepEqual(jailed.content, [{ type: 'text', text: 'jailed' }])
 
+  // Structured output schema (dsh-tool-bash `oneOf`) receives a foreground object.
+  const structured = await onExecute(
+    {
+      name: 'bash',
+      agent,
+      arguments: { command: 'printf structured' },
+      definition: { output: { schema: { oneOf: [{ type: 'object' }] } } },
+    },
+    next,
+  )
+  assert.equal(nextCalled, 0)
+  assert.equal(structured.value.kind, 'foreground')
+  assert.equal(structured.value.exitCode, 0)
+  assert.equal(structured.value.stdout.text, 'structured')
+
   // Non-bash tools pass straight through.
-  const other = await onExecute({ name: 'read_file', agent, args: {} }, next)
+  const other = await onExecute({ name: 'read_file', agent, arguments: {} }, next)
   assert.equal(nextCalled, 1)
   assert.equal(other.value, 'host')
 
@@ -139,7 +155,7 @@ test('tools/execute intercepts regular bash calls in a fresh bwrap jail when ena
   const cmd = commands.get('bwrap')
   await cmd.handler({ agent, rawInput: 'read-only' })
   const roRes = await onExecute(
-    { name: 'bash', agent, args: { command: 'touch probe.txt 2>&1 || printf ro-denied' } },
+    { name: 'bash', agent, arguments: { command: 'touch probe.txt 2>&1 || printf ro-denied' } },
     next,
   )
   assert.equal(nextCalled, 1)
@@ -147,14 +163,14 @@ test('tools/execute intercepts regular bash calls in a fresh bwrap jail when ena
 
   // `/bwrap off` disables bash interception so bash delegates to next().
   await cmd.handler({ agent, rawInput: 'off' })
-  const unjailed = await onExecute({ name: 'bash', agent, args: { command: 'echo hi' } }, next)
+  const unjailed = await onExecute({ name: 'bash', agent, arguments: { command: 'echo hi' } }, next)
   assert.equal(nextCalled, 2)
   assert.equal(unjailed.value, 'host')
 
   // `/bwrap on` re-enables writable bash interception.
   await cmd.handler({ agent, rawInput: 'on' })
   const rwRes = await onExecute(
-    { name: 'bash', agent, args: { command: 'touch probe.txt && printf rw-ok' } },
+    { name: 'bash', agent, arguments: { command: 'touch probe.txt && printf rw-ok' } },
     next,
   )
   assert.equal(nextCalled, 2)

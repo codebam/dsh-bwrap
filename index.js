@@ -156,7 +156,7 @@ export function apply(ctx, rawConfig = {}) {
     return { changed: true, closed, current }
   }
 
-  const runStrict = async (agent, command, { network, readOnly, timeoutMs } = {}, signal) => {
+  const runStrictRaw = async (agent, command, { network, readOnly, timeoutMs } = {}, signal) => {
     const workspace = agent?.session?.header?.cwd
     if (typeof workspace !== 'string' || workspace.length === 0) {
       throw new Error('bwrap requires an owning agent session with a workspace')
@@ -180,6 +180,11 @@ export function apply(ctx, rawConfig = {}) {
       maxOutputChars: config.maxOutputChars,
     })
     state.last = { command, exitCode: result.exitCode, at: Date.now() }
+    return { workspace, result }
+  }
+
+  const runStrict = async (agent, command, options = {}, signal) => {
+    const { result } = await runStrictRaw(agent, command, options, signal)
     return formatRun(result)
   }
 
@@ -356,26 +361,46 @@ export function apply(ctx, rawConfig = {}) {
   // Intercept regular `bash` tool calls and run each one inside a fresh
   // bubblewrap jail whenever the session's bash jail is enabled.
   if (typeof ctx.on === 'function') {
+    const shellQuote = (s) => `'${s.replace(/'/g, `'\\''`)}'`
     ctx.on('tools/execute', async (exec, next) => {
       if (exec?.name !== 'bash') return next()
       const agent = exec.agent
       if (agent === undefined) return next()
       const state = stateFor(agent)
       if (!state.wrapBash) return next()
-      const command = exec.args?.command
-      if (typeof command !== 'string') return next()
-      const timeoutMs = typeof exec.args?.timeoutMs === 'number'
-        ? exec.args.timeoutMs
-        : typeof exec.args?.timeout === 'number'
-          ? exec.args.timeout
+      const toolArgs = exec.arguments ?? exec.args
+      const rawCommand = toolArgs?.command
+      if (typeof rawCommand !== 'string') return next()
+      const command = typeof toolArgs?.workdir === 'string' && toolArgs.workdir.length > 0
+        ? `cd -- ${shellQuote(toolArgs.workdir)} && ${rawCommand}`
+        : rawCommand
+      const timeoutMs = typeof toolArgs?.timeoutMs === 'number'
+        ? toolArgs.timeoutMs
+        : typeof toolArgs?.timeout === 'number'
+          ? toolArgs.timeout
           : undefined
-      const output = await runStrict(agent, command, {
+      const { workspace, result } = await runStrictRaw(agent, command, {
         readOnly: state.readOnly,
         timeoutMs,
       }, exec.signal)
+      const output = formatRun(result)
+      const expectsStructured = Array.isArray(exec.definition?.output?.schema?.oneOf)
+      const value = expectsStructured
+        ? {
+            kind: 'foreground',
+            cwd: workspace,
+            exitCode: result.exitCode ?? null,
+            signal: result.signal ?? null,
+            timedOut: result.timedOut,
+            aborted: Boolean(exec.signal?.aborted),
+            timeoutMs: result.timeoutMs,
+            stdout: { text: result.stdout, truncated: result.truncated },
+            stderr: { text: result.stderr, truncated: result.truncated },
+          }
+        : output
       return {
         isError: false,
-        value: output,
+        value,
         content: [{ type: 'text', text: output }],
       }
     })
