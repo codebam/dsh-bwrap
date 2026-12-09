@@ -1,0 +1,3 @@
+- insert:
+    - id: bwrap
+      name: '@codebam/dsh-bwrap'

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Bubblewrap 沙箱",
+    "description": "在 bubblewrap 沙箱中运行命令，并用 /bwrap 切换会话的沙箱模式。",
+    "detail": "docs/DETAIL.md"
+  }
+}

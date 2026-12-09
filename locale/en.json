@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Bubblewrap sandbox",
+    "description": "Run commands in a bubblewrap jail and switch the session sandbox mode with /bwrap.",
+    "detail": "docs/DETAIL.md"
+  }
+}
